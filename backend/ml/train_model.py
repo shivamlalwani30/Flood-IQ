@@ -146,22 +146,23 @@ def train():
     df = load_or_generate_dataset()
     logger.info("Dataset: %d rows, flood rate %.1f%%", len(df), 100 * df["flood_label"].mean())
 
-    X = df[FEATURE_COLS]
+    X = df[FEATURE_COLS].astype(np.float32)
     y_clf = df["flood_label"]
     y_reg = df["depth_cm"]
+    del df
 
     X_train, X_test, y_clf_train, y_clf_test, y_reg_train, y_reg_test = train_test_split(
         X, y_clf, y_reg, test_size=0.2, random_state=42, stratify=y_clf
     )
 
     clf = RandomForestClassifier(
-        n_estimators=200, max_depth=12, min_samples_leaf=5,
-        class_weight="balanced", random_state=42, n_jobs=-1,
+        n_estimators=100, max_depth=10, min_samples_leaf=10,
+        class_weight="balanced", random_state=42, n_jobs=1,
     )
     clf.fit(X_train, y_clf_train)
 
     reg = RandomForestRegressor(
-        n_estimators=200, max_depth=12, min_samples_leaf=5, random_state=42, n_jobs=-1,
+        n_estimators=100, max_depth=10, min_samples_leaf=10, random_state=42, n_jobs=1,
     )
     # Depth regressor only meaningful where flooding actually occurs.
     flood_mask_train = y_clf_train == 1
@@ -183,7 +184,11 @@ def train():
     for k, v in metrics.items():
         logger.info("%s: %s", k, v)
 
-    joblib.dump({"classifier": clf, "regressor": reg, "metrics": metrics, "feature_cols": FEATURE_COLS}, MODEL_PATH)
+    joblib.dump(
+        {"classifier": clf, "regressor": reg, "metrics": metrics, "feature_cols": FEATURE_COLS},
+        MODEL_PATH,
+        compress=3,
+    )
     logger.info("Model saved to %s", MODEL_PATH)
     return metrics
 

@@ -7,16 +7,22 @@ shortest path through the road graph.
 """
 
 import logging
+import math
 import time
-
 import networkx as nx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from core.graph_engine import get_graph, nearest_node
 from core.flood_weights import apply_flood_weights
-from core.routing_engine import compute_flood_aware_path, trace_edge_weight_changes, NoPassableRouteError
+from core.routing_engine import (
+    compute_flood_aware_path,
+    compute_vehicle_route,
+    trace_edge_weight_changes,
+    NoPassableRouteError,
+)
 from core.state import state
+from core.websocket_manager import manager
 
 logger = logging.getLogger("floodiq.routing")
 router = APIRouter(tags=["routing"])
@@ -51,10 +57,10 @@ def geocode(text: str) -> tuple[float, float]:
 
 
 class RouteRequest(BaseModel):
-    origin_lat: float | None = None
-    origin_lng: float | None = None
-    destination_lat: float | None = None
-    destination_lng: float | None = None
+    origin_lat: float | None = Field(default=None, ge=-90, le=90)
+    origin_lng: float | None = Field(default=None, ge=-180, le=180)
+    destination_lat: float | None = Field(default=None, ge=-90, le=90)
+    destination_lng: float | None = Field(default=None, ge=-180, le=180)
     origin_text: str | None = None
     destination_text: str | None = None
     vehicle_id: str | None = None
@@ -84,7 +90,9 @@ class RouteResponse(BaseModel):
 
 def _resolve_point(lat, lng, text) -> tuple[float, float]:
     if lat is not None and lng is not None:
-        return lat, lng
+        if not (math.isfinite(lat) and math.isfinite(lng)):
+            raise HTTPException(status_code=400, detail="Coordinates must be finite numbers")
+        return float(lat), float(lng)
     if text:
         return geocode(text)
     raise HTTPException(status_code=400, detail="Must provide either lat/lng or text for this point")
@@ -104,8 +112,16 @@ def _shortest_parallel_edge(G, u, v) -> dict:
 
 
 @router.post("/route", response_model=RouteResponse)
-def compute_route(req: RouteRequest):
+async def compute_route(req: RouteRequest):
     t0 = time.perf_counter()
+
+    if req.vehicle_id:
+        vehicle = state.get_vehicle(req.vehicle_id)
+        if vehicle is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Vehicle '{req.vehicle_id}' not found"
+            )
 
     origin_lat, origin_lng = _resolve_point(req.origin_lat, req.origin_lng, req.origin_text)
     dest_lat, dest_lng = _resolve_point(req.destination_lat, req.destination_lng, req.destination_text)
@@ -117,8 +133,29 @@ def compute_route(req: RouteRequest):
     dest_node = nearest_node(G, dest_lat, dest_lng)
 
     try:
-        path_coords, distance_m, travel_seconds = compute_flood_aware_path(G, origin_node, dest_node)
+        if req.vehicle_id:
+            path_coords, distance_m, travel_seconds = compute_vehicle_route(
+                G, origin_lat, origin_lng, dest_lat, dest_lng
+            )
+        else:
+            path_coords, distance_m, travel_seconds = compute_flood_aware_path(G, origin_node, dest_node)
     except NoPassableRouteError as e:
+        if req.vehicle_id:
+            blocked_vehicle = state.update_vehicle_route(
+                vehicle_id=req.vehicle_id,
+                eta_seconds=None,
+                distance_m=None,
+                status="blocked",
+                route_coords=[],
+                destination_lat=dest_lat,
+                destination_lng=dest_lng,
+            )
+            await manager.broadcast("vehicle_updated", blocked_vehicle)
+            await manager.broadcast("alert", {
+                "severity": "HIGH",
+                "message": f"{req.vehicle_id} has no passable route under current flood conditions.",
+                "zones_affected": [],
+            })
         raise HTTPException(
             status_code=409,
             detail=f"No passable route exists between these points given current flood conditions. {e}",
@@ -154,7 +191,23 @@ def compute_route(req: RouteRequest):
     compute_ms = (time.perf_counter() - t0) * 1000
 
     if req.vehicle_id:
-        state.update_vehicle_route(req.vehicle_id, eta_seconds=travel_seconds, distance_m=distance_m)
+        updated_vehicle = state.update_vehicle_route(
+            vehicle_id=req.vehicle_id,
+            eta_seconds=travel_seconds,
+            distance_m=distance_m,
+            status="en_route",
+            route_coords=path_coords,
+            destination_lat=dest_lat,
+            destination_lng=dest_lng,
+        )
+        await manager.broadcast("vehicle_updated", updated_vehicle)
+        await manager.broadcast("vehicle_rerouted", {
+            "vehicle_id": req.vehicle_id,
+            "new_path": path_coords,
+            "new_eta": travel_seconds,
+            "new_distance": distance_m,
+            "status": "en_route",
+        })
 
     logger.info(
         "Route computed: %.0fm, %.0fs, %d impassable edges avoided, %.1fms",

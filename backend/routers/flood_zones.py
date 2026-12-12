@@ -6,10 +6,15 @@ polygons) for the frontend to draw as map overlays.
 """
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
 
 from core.state import state
 
 router = APIRouter(tags=["flood_zones"])
+
+
+class FloodTriggerRequest(BaseModel):
+    depth_cm: float = Field(ge=0, le=500)
 
 
 @router.get("/zones")
@@ -23,6 +28,15 @@ def get_zone(zone_id: str):
     if zone_id not in zones:
         raise HTTPException(status_code=404, detail=f"Unknown zone: {zone_id}")
     return zones[zone_id]
+
+
+@router.post("/zones/{zone_id}/flood")
+async def trigger_zone_flood(zone_id: str, payload: FloodTriggerRequest):
+    if zone_id not in state.flood_zones:
+        raise HTTPException(status_code=404, detail=f"Unknown zone: {zone_id}")
+    from main import _apply_flood_event
+    await _apply_flood_event(zone_id, payload.depth_cm)
+    return state.zone_public(zone_id)
 
 
 @router.get("/scenarios")

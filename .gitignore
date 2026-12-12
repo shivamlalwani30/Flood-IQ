@@ -1,0 +1,25 @@
+# Python virtual environment & bytecode
+backend/venv/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+**/.pytest_cache/
+
+# Node / Vite frontend build & dependencies
+frontend/node_modules/
+frontend/dist/
+
+# Environment variables (keep .env.example tracked)
+.env
+.env.local
+frontend/.env
+frontend/.env.local
+backend/.env
+backend/.env.local
+
+# OS metadata
+desktop.ini
+.DS_Store
+
+# Original unoptimized ML model backup (>100 MB GitHub limit)
+backend/ml/model.pkl.orig

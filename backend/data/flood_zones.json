@@ -5,7 +5,7 @@
     "center_lat": 12.935,
     "center_lng": 77.614,
     "radius_m": 600,
-    "depth_cm": 65.0
+    "depth_cm": 0
   },
   "KRM_02": {
     "zone_id": "KRM_02",
@@ -13,7 +13,7 @@
     "center_lat": 12.94,
     "center_lng": 77.625,
     "radius_m": 450,
-    "depth_cm": 38.5
+    "depth_cm": 0
   },
   "BTM_01": {
     "zone_id": "BTM_01",
@@ -21,7 +21,7 @@
     "center_lat": 12.916,
     "center_lng": 77.61,
     "radius_m": 500,
-    "depth_cm": 26.6
+    "depth_cm": 0
   },
   "HSR_01": {
     "zone_id": "HSR_01",

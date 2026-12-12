@@ -1,7 +1,7 @@
 import React from 'react'
 import { MapContainer, TileLayer, Polygon, Polyline, Marker, Popup, Tooltip, useMapEvents } from 'react-leaflet'
 import L from 'leaflet'
-import { DEFAULT_CENTER, DEFAULT_ZOOM, vehicleIcon, formatEta } from '../utils/mapHelpers'
+import { DEFAULT_CENTER, DEFAULT_ZOOM, vehicleIcon, formatEta, formatDistance } from '../utils/mapHelpers'
 
 // Div-icon vehicle marker built from an emoji + colored glow halo, avoiding a
 // dependency on external marker icon image assets (which break easily in
@@ -48,21 +48,92 @@ function destinationDivIcon() {
       <div style="position:relative;width:24px;height:24px;">
         <div style="
           position:absolute;inset:-6px;border-radius:50%;
-          background:rgba(0,245,255,0.1);
+          background:rgba(255,59,92,0.15);
           animation:dot-pulse 2s ease-in-out infinite;
         "></div>
         <div style="
           position:absolute;inset:0;border-radius:50%;
-          background:#00F5FF;
+          background:#FF3B5C;
           border:3px solid rgba(2,11,20,0.9);
-          box-shadow:0 0 20px rgba(0,245,255,0.8),
-                     0 0 40px rgba(0,245,255,0.4);
+          box-shadow:0 0 20px rgba(255,59,92,0.8),
+                    0 0 40px rgba(255,59,92,0.4);
         "></div>
       </div>
     `,
     iconSize: [24, 24],
     iconAnchor: [12, 12],
   })
+}
+
+function AnimatedVehicleMarker({ vehicle, isSelected, onSelect }) {
+  const [position, setPosition] = React.useState([
+    vehicle.lat,
+    vehicle.lng
+  ])
+
+  const currentPosition = React.useRef(position)
+
+  React.useEffect(() => {
+    const start = [...currentPosition.current]
+    const target = [vehicle.lat, vehicle.lng]
+
+    const duration = 900
+    const startTime = performance.now()
+
+    let animationFrame
+
+    const animate = (now) => {
+      const progress = Math.min(
+        (now - startTime) / duration,
+        1
+      )
+
+      const lat = start[0] + (target[0] - start[0]) * progress
+      const lng = start[1] + (target[1] - start[1]) * progress
+
+      const nextPosition = [lat, lng]
+
+      currentPosition.current = nextPosition
+      setPosition(nextPosition)
+
+      if (progress < 1) {
+        animationFrame = requestAnimationFrame(animate)
+      }
+    }
+
+    animationFrame = requestAnimationFrame(animate)
+
+    return () => cancelAnimationFrame(animationFrame)
+
+  }, [vehicle.lat, vehicle.lng])
+
+  return (
+    <Marker
+      position={position}
+      icon={makeVehicleDivIcon(
+        vehicle.type,
+        isSelected,
+        vehicle.status
+      )}
+      eventHandlers={{
+        click: () => onSelect?.(vehicle.id)
+      }}
+    >
+      <Popup>
+        <div className="font-mono text-xs space-y-0.5">
+          <div className="font-semibold">{vehicle.id}</div>
+          <div>Type: {vehicle.type}</div>
+          <div>Status: {(vehicle.status || 'idle').toUpperCase()}</div>
+          {vehicle.eta_seconds != null && (
+            <div>ETA: {formatEta(vehicle.eta_seconds)}</div>
+          )}
+          {vehicle.distance_m != null && (
+            <div>Dist: {formatDistance(vehicle.distance_m)}</div>
+          )}
+        </div>
+      </Popup>
+    </Marker>
+  )
 }
 
 // Wires up map click events. Must render inside <MapContainer> to access
@@ -105,13 +176,15 @@ export default function FloodMap({
         zoomControl={true}
       >
         <TileLayer
-          attribution='&copy; OpenStreetMap contributors'
-          url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-        />
+  attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+/>
 
         <MapClickHandler onMapClick={onMapClick} />
 
-      {floodZones.map((zone) => {
+      {floodZones
+        .filter((zone) => zone.depth_cm > 0 && Array.isArray(zone.polygon) && zone.polygon.length > 2)
+        .map((zone) => {
         const depth = zone.depth_cm
         const isCritical = depth > 60
         const isModerate = depth > 30
@@ -178,64 +251,130 @@ export default function FloodMap({
         </Polyline>
       )}
 
-      {routePath && routePath.length > 1 && (
-        <>
-          {/* Glow shadow layer */}
+      {/* Citizen / standalone route overlay */}
+      {Array.isArray(routePath) && routePath.length > 1 && (
+        <React.Fragment>
           <Polyline
             positions={routePath}
             pathOptions={{
-              color: '#00F5FF',
-              weight: 12,
-              opacity: 0.15,
+              color: '#00D4AA',
+              weight: 10,
+              opacity: 0.18,
               lineCap: 'round',
             }}
           />
-          {/* Main route */}
           <Polyline
             positions={routePath}
             pathOptions={{
-              color: '#00F5FF',
+              color: '#00D4AA',
               weight: 4,
               opacity: 0.95,
-              lineCap: 'round',
-              dashArray: '12, 6',
-            }}
-          />
-          {/* Core bright line */}
-          <Polyline
-            positions={routePath}
-            pathOptions={{
-              color: '#FFFFFF',
-              weight: 1.5,
-              opacity: 0.6,
+              dashArray: '8, 6',
               lineCap: 'round',
             }}
-          />
-        </>
+          >
+            <Tooltip sticky>
+              <strong>SAFE CITIZEN ROUTE</strong>
+            </Tooltip>
+          </Polyline>
+        </React.Fragment>
       )}
 
-      {destination && (
+      {Array.isArray(destination) && destination.length === 2 && (
         <Marker position={destination} icon={destinationDivIcon()}>
-          <Popup>Destination</Popup>
+          <Tooltip permanent direction="top" offset={[0, -12]}>
+            CITIZEN DESTINATION
+          </Tooltip>
         </Marker>
       )}
 
-      {vehicles.map((v) => (
-        <Marker
-          key={v.id}
-          position={[v.lat, v.lng]}
-          icon={makeVehicleDivIcon(v.type, v.id === selectedVehicleId, v.status)}
-          eventHandlers={{ click: () => onSelectVehicle?.(v.id) }}
+      {/* Routes for all moving vehicles */}
+{vehicles
+  .filter(
+    (v) => v.status === 'en_route' && v.route?.length > 1
+  )
+  .map((v) => {
+    const routeColors = {
+      AMB_01: '#00F5FF',
+      AMB_02: '#A855F7',
+      FIRE_01: '#F59E0B',
+    }
+
+    const color = routeColors[v.id] || '#00D4AA'
+
+    return (
+      <React.Fragment key={`route-${v.id}`}>
+        {/* Route glow */}
+        <Polyline
+          positions={v.route}
+          pathOptions={{
+            color,
+            weight: 12,
+            opacity: 0.18,
+            lineCap: 'round',
+          }}
+        />
+
+        {/* Main route */}
+        <Polyline
+          positions={v.route}
+          pathOptions={{
+            color,
+            weight: 4,
+            opacity: 0.95,
+            lineCap: 'round',
+          }}
         >
-          <Popup>
-            <div className="font-mono text-xs space-y-0.5">
-              <div className="font-semibold">{v.id}</div>
-              <div>Type: {v.type}</div>
-              {v.eta_seconds != null && <div>ETA: {formatEta(v.eta_seconds)}</div>}
-            </div>
-          </Popup>
-        </Marker>
-        ))}
+          <Tooltip sticky>
+            <strong>{v.id} — ACTIVE ROUTE</strong>
+          </Tooltip>
+        </Polyline>
+      </React.Fragment>
+    )
+  })}
+
+      {/* Destination markers for all vehicles */}
+{vehicles
+  .filter(
+    (v) =>
+      v.destination_lat != null &&
+      v.destination_lng != null &&
+      v.status !== 'arrived'
+  )
+  .map((v) => (
+    <Marker
+      key={`destination-${v.id}`}
+      position={[v.destination_lat, v.destination_lng]}
+      icon={destinationDivIcon()}
+    >
+      <Popup>
+        <div className="font-mono text-xs">
+          <strong style={{ color: '#FF3B5C' }}>
+            DESTINATION
+          </strong>
+          <div>Vehicle: {v.id}</div>
+          <div>
+            Going to: {v.destination_label || 'Assigned destination'}
+          </div>
+          <div>Status: {v.status}</div>
+        </div>
+      </Popup>
+      <Tooltip permanent direction="top" offset={[0, -12]}>
+        {v.id} DESTINATION
+      </Tooltip>
+    </Marker>
+  ))}
+
+      {vehicles
+        .filter((v) => typeof v.lat === 'number' && typeof v.lng === 'number')
+        .map((v) => (
+  <AnimatedVehicleMarker
+    key={v.id}
+    vehicle={v}
+    isSelected={v.id === selectedVehicleId}
+    onSelect={onSelectVehicle}
+  />
+))}
       </MapContainer>
 
       {/* Honest, persistent disclosure rather than something a sharp judge

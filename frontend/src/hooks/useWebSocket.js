@@ -40,15 +40,45 @@ export function useWebSocket(onEvent) {
   const reconnectTimer = useRef(null)
   const onEventRef = useRef(onEvent)
   const onCloseOrErrorFired = useRef(true)
+  const mountedRef = useRef(true)
   onEventRef.current = onEvent
 
+  const scheduleReconnect = useCallback(() => {
+    if (!mountedRef.current) return
+    if (reconnectTimer.current) return
+    const delay = Math.min(
+      RECONNECT_DELAY_MS * 2 ** reconnectAttempt.current,
+      MAX_RECONNECT_DELAY_MS
+    )
+    reconnectTimer.current = setTimeout(() => {
+      reconnectTimer.current = null
+      if (!mountedRef.current) return
+      reconnectAttempt.current += 1
+      setReconnectAttempts(reconnectAttempt.current)
+      connectRef.current?.()
+    }, delay)
+  }, [])
+
+  const connectRef = useRef(null)
+
   const connect = useCallback(() => {
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) return
+    if (!mountedRef.current) return
+    if (
+      wsRef.current &&
+      (wsRef.current.readyState === WebSocket.OPEN ||
+        wsRef.current.readyState === WebSocket.CONNECTING)
+    ) {
+      return
+    }
 
     const ws = new WebSocket(WS_URL)
     wsRef.current = ws
 
     ws.onopen = () => {
+      if (!mountedRef.current || wsRef.current !== ws) {
+        ws.close()
+        return
+      }
       setConnected(true)
       setLastConnectedAt(Date.now())
       reconnectAttempt.current = 0
@@ -57,6 +87,7 @@ export function useWebSocket(onEvent) {
     }
 
     ws.onmessage = (msg) => {
+      if (!mountedRef.current || wsRef.current !== ws) return
       try {
         const parsed = JSON.parse(msg.data)
         setLastEvent(parsed)
@@ -68,58 +99,45 @@ export function useWebSocket(onEvent) {
 
     ws.onclose = () => {
       onCloseOrErrorFired.current = true
+      if (!mountedRef.current || wsRef.current !== ws) return
+      wsRef.current = null
       setConnected(false)
       console.warn('[FloodIQ WS] disconnected — scheduling reconnect')
       scheduleReconnect()
     }
 
     ws.onerror = () => {
-      // In standards-compliant browsers, onclose always fires immediately
-      // after onerror for a failed connection (verified: this is the
-      // documented behavior in Chrome/Firefox), so onclose above already
-      // handles state + reconnect scheduling. We deliberately do NOT call
-      // ws.close() here — closing a socket that's already erroring can
-      // recurse back through error/close handlers in some WebSocket
-      // client implementations.
-      //
-      // Defense in depth: a small number of non-browser WebSocket clients
-      // (e.g. Node's built-in client, used only in this project's own
-      // test suite, never in the shipped browser app) are known to skip
-      // onclose after a failed connection. As a safety net in case any
-      // browser/proxy combination on the demo network ever behaves the
-      // same way, fall back to scheduling a reconnect directly if onclose
-      // hasn't fired within a short grace window.
+      if (!mountedRef.current || wsRef.current !== ws) return
       console.warn('[FloodIQ WS] connection error')
       onCloseOrErrorFired.current = false
       setTimeout(() => {
+        if (!mountedRef.current || wsRef.current !== ws) return
         if (!onCloseOrErrorFired.current) {
           console.warn('[FloodIQ WS] onclose did not fire after error — reconnecting via fallback path')
+          wsRef.current = null
           setConnected(false)
           scheduleReconnect()
         }
       }, 250)
     }
-  }, [])
+  }, [scheduleReconnect])
 
-  const scheduleReconnect = useCallback(() => {
-    if (reconnectTimer.current) return
-    const delay = Math.min(
-      RECONNECT_DELAY_MS * 2 ** reconnectAttempt.current,
-      MAX_RECONNECT_DELAY_MS
-    )
-    reconnectTimer.current = setTimeout(() => {
-      reconnectTimer.current = null
-      reconnectAttempt.current += 1
-      setReconnectAttempts(reconnectAttempt.current)
-      connect()
-    }, delay)
-  }, [connect])
+  connectRef.current = connect
 
   useEffect(() => {
+    mountedRef.current = true
     connect()
     return () => {
-      if (reconnectTimer.current) clearTimeout(reconnectTimer.current)
-      wsRef.current?.close()
+      mountedRef.current = false
+      if (reconnectTimer.current) {
+        clearTimeout(reconnectTimer.current)
+        reconnectTimer.current = null
+      }
+      const ws = wsRef.current
+      wsRef.current = null
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close()
+      }
     }
   }, [connect])
 

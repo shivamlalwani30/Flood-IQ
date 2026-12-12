@@ -34,9 +34,8 @@ def edge_intersects_zone(u_coords, v_coords, zone: dict) -> bool:
     """
     Check whether an edge (defined by its endpoint coordinates) intersects
     a flood zone. Zones are represented as a circle (center_lat, center_lng,
-    radius_m) for simplicity and demo robustness — this is intentionally
-    simpler than true polygon intersection so it's fast and predictable
-    live on stage, while still being geographically meaningful.
+    radius_m). Checks endpoints and closest point along the edge segment
+    in local planar meters so long edges passing through a zone are caught.
     """
     center_lat = zone["center_lat"]
     center_lng = zone["center_lng"]
@@ -46,11 +45,22 @@ def edge_intersects_zone(u_coords, v_coords, zone: dict) -> bool:
         if _point_in_circle(lat, lon, center_lat, center_lng, radius_m):
             return True
 
-    # Also check the edge midpoint, so long edges that pass through a zone
-    # without an endpoint inside it are still caught.
-    mid_lat = (u_coords[0] + v_coords[0]) / 2
-    mid_lon = (u_coords[1] + v_coords[1]) / 2
-    return _point_in_circle(mid_lat, mid_lon, center_lat, center_lng, radius_m)
+    cos_lat = math.cos(math.radians(center_lat))
+    ux = (u_coords[1] - center_lng) * 111_320 * cos_lat
+    uy = (u_coords[0] - center_lat) * 111_320
+    vx = (v_coords[1] - center_lng) * 111_320 * cos_lat
+    vy = (v_coords[0] - center_lat) * 111_320
+
+    dx = vx - ux
+    dy = vy - uy
+    seg_len_sq = dx * dx + dy * dy
+    if seg_len_sq == 0:
+        return False
+
+    t = max(0.0, min(1.0, -(ux * dx + uy * dy) / seg_len_sq))
+    closest_x = ux + t * dx
+    closest_y = uy + t * dy
+    return (closest_x * closest_x + closest_y * closest_y) ** 0.5 <= radius_m
 
 
 def get_flood_weight(base_weight: float, u_coords, v_coords, flood_zones: Iterable[dict]) -> float:

@@ -46,134 +46,373 @@ export default function App() {
   const replayCancelRef = useRef(false)
   const [verifying, setVerifying] = useState(false)
   const [verificationReport, setVerificationReport] = useState(null)
+  const [pickingMapDestination, setPickingMapDestination] = useState(false)
   const demoCancelRef = useRef(false)
+  const alertTimerRef = useRef(null)
+  const wsVehicleEpochRef = useRef(0)
+  const wsZoneEpochRef = useRef(0)
+  const bootstrapLoadedOnceRef = useRef(false)
   const vehiclesRef = useRef([])
   useEffect(() => {
     vehiclesRef.current = vehicles
   }, [vehicles])
 
+  const selectedVehicleIdRef = useRef(selectedVehicleId)
+  useEffect(() => {
+    selectedVehicleIdRef.current = selectedVehicleId
+  }, [selectedVehicleId])
+
+  const showAlert = useCallback((alertData, durationMs = 6000) => {
+    if (alertTimerRef.current) clearTimeout(alertTimerRef.current)
+    setAlertMsg(alertData)
+    alertTimerRef.current = setTimeout(() => {
+      alertTimerRef.current = null
+      setAlertMsg(null)
+    }, durationMs)
+  }, [])
+
+  const loadBootstrapState = useCallback(async () => {
+    const startVehicleEpoch = wsVehicleEpochRef.current
+    const startZoneEpoch = wsZoneEpochRef.current
+    try {
+      const [vRes, zRes, pRes, mRes, sRes] = await Promise.all([
+        fetch(`${API_BASE}/vehicles`),
+        fetch(`${API_BASE}/zones`),
+        fetch(`${API_BASE}/predict`),
+        fetch(`${API_BASE}/predict/model-info`),
+        fetch(`${API_BASE}/scenarios`),
+      ])
+      if (vRes.ok) {
+        const d = await vRes.json()
+        const fetched = d.vehicles || []
+        if (wsVehicleEpochRef.current === startVehicleEpoch) {
+          setVehicles(fetched)
+        } else {
+          // Preserve vehicles added/updated via WebSocket while the fetch was in flight
+          setVehicles((prev) => {
+            const byId = new Map(fetched.map((v) => [v.id, v]))
+            for (const v of prev) byId.set(v.id, v)
+            return Array.from(byId.values())
+          })
+        }
+        bootstrapLoadedOnceRef.current = true
+      }
+      if (zRes.ok) {
+        const d = await zRes.json()
+        const active = (d.zones || []).filter((z) => z.depth_cm > 0)
+        if (wsZoneEpochRef.current === startZoneEpoch) {
+          setFloodZones(active)
+        }
+      }
+      if (pRes.ok) { const d = await pRes.json(); setPredictions(d.predictions || []) }
+      if (mRes.ok) { const d = await mRes.json(); setModelAccuracy(d.accuracy ?? null) }
+      if (sRes.ok) { const d = await sRes.json(); setScenarios(d.scenarios || []) }
+    } catch (e) {
+      console.warn('[FloodIQ] bootstrap fetch failed (backend may still be starting):', e)
+    }
+  }, [])
+
   const handleWsEvent = useCallback((msg) => {
     const { event, data } = msg
+    const currentSelectedId = selectedVehicleIdRef.current
+
     switch (event) {
       case 'flood_zone_update':
+        wsZoneEpochRef.current += 1
         setFloodZones((prev) => {
           const idx = prev.findIndex((z) => z.zone_id === data.zone_id)
-          if (idx === -1) return [...prev, data]
+          if (idx === -1) return data.depth_cm > 0 ? [...prev, data] : prev
+
           const next = [...prev]
           next[idx] = { ...next[idx], ...data }
-          return next
+          return next.filter((z) => z.depth_cm > 0)
         })
         break
+
       case 'vehicle_rerouted':
+        wsVehicleEpochRef.current += 1
         setVehicles((prev) =>
           prev.map((v) =>
             v.id === data.vehicle_id
-              ? { ...v, eta_seconds: data.new_eta, status: 'en_route' }
+              ? {
+                  ...v,
+                  eta_seconds: data.new_eta,
+                  distance_m: data.new_distance ?? v.distance_m,
+                  route: data.new_path ?? v.route,
+                  route_index: 0,
+                  status: data.status || 'en_route',
+                }
               : v
           )
         )
-        if (data.vehicle_id === selectedVehicleId && data.new_path) {
-          setRoutePath(data.new_path)
+        break
+
+      case 'vehicle_position':
+        wsVehicleEpochRef.current += 1
+        setVehicles((prev) =>
+          prev.map((v) =>
+            v.id === data.vehicle_id
+              ? {
+                  ...v,
+                  lat: data.lat,
+                  lng: data.lng,
+                  eta_seconds: data.eta_seconds,
+                  distance_m: data.distance_m,
+                  status: data.status,
+                  route_index: data.route_index,
+                }
+              : v
+          )
+        )
+        break
+
+      case 'vehicle_arrived':
+        wsVehicleEpochRef.current += 1
+        setVehicles((prev) =>
+          prev.map((v) =>
+            v.id === data.vehicle_id
+              ? {
+                  ...v,
+                  lat: data.lat,
+                  lng: data.lng,
+                  eta_seconds: 0,
+                  distance_m: 0,
+                  status: 'arrived',
+                }
+              : v
+          )
+        )
+        break
+
+      case 'vehicle_added':
+        wsVehicleEpochRef.current += 1
+        setVehicles((prev) =>
+          prev.some((v) => v.id === data.id)
+            ? prev
+            : [...prev, data]
+        )
+        break
+
+      case 'vehicle_updated':
+        wsVehicleEpochRef.current += 1
+        setVehicles((prev) => {
+          const exists = prev.some((v) => v.id === data.id)
+          return exists
+            ? prev.map((v) => (v.id === data.id ? { ...v, ...data } : v))
+            : [...prev, data]
+        })
+        if (data.id === currentSelectedId && data.status === 'blocked') {
+          setOldRoutePath(null)
+          setRouteComparison(null)
+          setEdgeWeightChanges([])
         }
         break
+
+      case 'vehicle_deleted':
+        wsVehicleEpochRef.current += 1
+        setVehicles((prev) =>
+          prev.filter((v) => v.id !== data.vehicle_id)
+        )
+        if (currentSelectedId === data.vehicle_id) {
+          setSelectedVehicleId(null)
+          setPickingMapDestination(false)
+          setOldRoutePath(null)
+          setRouteComparison(null)
+          setEdgeWeightChanges([])
+        }
+        break
+
       case 'prediction_update':
         setPredictions((prev) => {
           const idx = prev.findIndex((p) => p.zone_id === data.zone_id)
+
           const entry = {
             zone_id: data.zone_id,
             probability_6h: data['6h_probability'],
             predicted_depth_cm: data.predicted_depth_cm,
           }
+
           if (idx === -1) return [...prev, entry]
+
           const next = [...prev]
           next[idx] = entry
           return next
         })
         break
-      case 'vehicle_added':
-        // Adds the vehicle for every OTHER connected client. The client that
-        // originated this add already has it in state via the optimistic
-        // local update in handleAddVehicle, so guard against double-adding.
-        setVehicles((prev) =>
-          prev.some((v) => v.id === data.id) ? prev : [...prev, data]
-        )
-        break
+
       case 'state_reset':
-        // Mirror the backend's full reset locally so every connected
-        // client (not just whoever clicked the reset button) ends up
-        // showing the same clean state.
+        wsVehicleEpochRef.current += 1
+        wsZoneEpochRef.current += 1
+        demoCancelRef.current = true
+        replayCancelRef.current = true
+        setDemoRunning(false)
+        setReplayRunning(null)
+        setReplayNarration(null)
         setFloodZones([])
         setVehicles([])
-        setPredictions([])
         setRoutePath(null)
         setOldRoutePath(null)
         setRouteComparison(null)
         setEdgeWeightChanges([])
         setSelectedVehicleId(null)
+        setPickingMapDestination(false)
         setCitizenResult(null)
         setCitizenError(null)
         setDestination(null)
-        setAlertMsg({ severity: 'INFO', message: data.message || 'System reset to clean state.' })
-        setTimeout(() => setAlertMsg(null), 4000)
+        setLastRecalcMs(null)
+
+        fetch(`${API_BASE}/predict`)
+          .then((r) => (r.ok ? r.json() : null))
+          .then((d) => {
+            if (d?.predictions) setPredictions(d.predictions)
+            else setPredictions([])
+          })
+          .catch(() => setPredictions([]))
+
+        showAlert({
+          severity: 'INFO',
+          message: data.message || 'System reset to clean state.',
+        }, 4000)
         break
+
       case 'alert':
-        setAlertMsg(data)
-        setTimeout(() => setAlertMsg(null), 6000)
+        showAlert(data, 6000)
         break
+
       default:
         console.debug('[FloodIQ] unhandled WS event', event, data)
     }
-  }, [selectedVehicleId])
+  }, [showAlert])
 
-  const { connected, send, reconnectAttempts, lastConnectedAt } = useWebSocket(handleWsEvent)
+  const { connected, send, reconnectAttempts } = useWebSocket(handleWsEvent)
   const backendHealth = useBackendHealth()
 
-  // Bootstrap: load initial vehicles, zones and predictions from backend on mount
-  // so demo state is ready immediately without any admin panel interaction.
+  // Bootstrap on mount and re-sync on WebSocket reconnect if needed.
   useEffect(() => {
-    const load = async () => {
-      try {
-        const [vRes, zRes, pRes, mRes, sRes] = await Promise.all([
-          fetch(`${API_BASE}/vehicles`),
-          fetch(`${API_BASE}/zones`),
-          fetch(`${API_BASE}/predict`),
-          fetch(`${API_BASE}/predict/model-info`),
-          fetch(`${API_BASE}/scenarios`),
-        ])
-        if (vRes.ok) { const d = await vRes.json(); setVehicles(d.vehicles || []) }
-        if (zRes.ok) { const d = await zRes.json(); setFloodZones((d.zones || []).filter(z => z.depth_cm > 0)) }
-        if (pRes.ok) { const d = await pRes.json(); setPredictions(d.predictions || []) }
-        if (mRes.ok) { const d = await mRes.json(); setModelAccuracy(d.accuracy ?? null) }
-        if (sRes.ok) { const d = await sRes.json(); setScenarios(d.scenarios || []) }
-      } catch (e) {
-        console.warn('[FloodIQ] bootstrap fetch failed (backend may still be starting):', e)
-      }
+    loadBootstrapState()
+  }, [loadBootstrapState])
+
+  useEffect(() => {
+    if (connected && !bootstrapLoadedOnceRef.current) {
+      loadBootstrapState()
     }
-    load()
-  }, [])
+  }, [connected, loadBootstrapState])
 
   const handleTriggerFlood = useCallback((zoneId, depthCm) => {
-    send('trigger_flood', { zone_id: zoneId, depth_cm: depthCm })
-  }, [send])
+    setOldRoutePath(null)
+    setRouteComparison(null)
+    setEdgeWeightChanges([])
+    if (!send('trigger_flood', { zone_id: zoneId, depth_cm: depthCm })) {
+      fetch(`${API_BASE}/zones/${zoneId}/flood`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ depth_cm: depthCm }),
+      }).catch((e) => showAlert({ severity: 'HIGH', message: `Flood trigger failed: ${e.message}` }))
+    }
+  }, [send, showAlert])
 
   const handleTriggerCascade = useCallback((zoneId, depthCm) => {
-    send('trigger_cascade', { zone_id: zoneId, depth_cm: depthCm })
-  }, [send])
-
-  const handleAddVehicle = useCallback((type) => {
-    const id = `${type.toUpperCase().slice(0, 3)}_${Math.floor(Math.random() * 90 + 10)}`
-    const newVehicle = {
-      id,
-      type,
-      lat: 12.935 + (Math.random() - 0.5) * 0.02,
-      lng: 77.61 + (Math.random() - 0.5) * 0.02,
-      eta_seconds: null,
-      distance_m: null,
-      status: 'idle',
+    setOldRoutePath(null)
+    setRouteComparison(null)
+    setEdgeWeightChanges([])
+    if (!send('trigger_cascade', { zone_id: zoneId, depth_cm: depthCm })) {
+      showAlert({ severity: 'HIGH', message: 'WebSocket disconnected — cannot trigger cascade.' })
     }
-    setVehicles((prev) => [...prev, newVehicle])
-    send('add_vehicle', { id, lat: newVehicle.lat, lng: newVehicle.lng, type })
-  }, [send])
+  }, [send, showAlert])
+
+  const handleAddVehicle = useCallback(async (type) => {
+    const prefix = type === 'fire_truck' ? 'FIRE' : type === 'rescue' ? 'RES' : 'AMB'
+    const existingIds = new Set(vehiclesRef.current.map((v) => v.id))
+    let num = 1
+    while (existingIds.has(`${prefix}_${String(num).padStart(2, '0')}`)) {
+      num += 1
+    }
+    const id = `${prefix}_${String(num).padStart(2, '0')}`
+    const lat = Number((12.939 + (Math.random() - 0.5) * 0.015).toFixed(6))
+    const lng = Number((77.618 + (Math.random() - 0.5) * 0.015).toFixed(6))
+
+    try {
+      const res = await fetch(`${API_BASE}/vehicles`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id, lat, lng, type }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        showAlert({ severity: 'HIGH', message: data.detail || `Failed to create ${id}` })
+        return
+      }
+      setVehicles((prev) => (prev.some((v) => v.id === data.id) ? prev : [...prev, data]))
+      setSelectedVehicleId(data.id)
+      showAlert({ severity: 'INFO', message: `Dispatched ${data.id} (${data.type}). Select destination in Dispatch tab.` }, 4000)
+    } catch (e) {
+      showAlert({ severity: 'HIGH', message: `Failed to add vehicle: ${e.message}` })
+    }
+  }, [showAlert])
+
+  const handleAssignDestination = useCallback(async (vehicleId, destLat, destLng, destLabel = null) => {
+    if (!vehicleId) return
+    setPickingMapDestination(false)
+    setOldRoutePath(null)
+    setRouteComparison(null)
+    setEdgeWeightChanges([])
+    try {
+      const res = await fetch(`${API_BASE}/vehicles/${vehicleId}/destination`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          destination_lat: destLat,
+          destination_lng: destLng,
+          destination_label: destLabel,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        showAlert({ severity: 'HIGH', message: data.detail || `Failed to assign destination for ${vehicleId}` })
+        return
+      }
+      if (data.vehicle) {
+        setVehicles((prev) =>
+          prev.map((v) => (v.id === vehicleId ? { ...v, ...data.vehicle } : v))
+        )
+      }
+    } catch (e) {
+      showAlert({ severity: 'HIGH', message: `Destination assignment failed: ${e.message}` })
+    }
+  }, [showAlert])
+
+  const handleDeleteVehicle = useCallback(async (vehicleId) => {
+    if (!vehicleId) return
+    try {
+      const res = await fetch(`${API_BASE}/vehicles/${vehicleId}`, { method: 'DELETE' })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        showAlert({ severity: 'HIGH', message: data.detail || `Failed to delete ${vehicleId}` })
+        return
+      }
+      setVehicles((prev) => prev.filter((v) => v.id !== vehicleId))
+      if (selectedVehicleIdRef.current === vehicleId) {
+        setSelectedVehicleId(null)
+        setPickingMapDestination(false)
+        setOldRoutePath(null)
+        setRouteComparison(null)
+        setEdgeWeightChanges([])
+      }
+    } catch (e) {
+      showAlert({ severity: 'HIGH', message: `Delete failed: ${e.message}` })
+    }
+  }, [showAlert])
+
+  const handleMapClick = useCallback((latlng) => {
+    if (!pickingMapDestination || !selectedVehicleIdRef.current) return
+    const [lat, lng] = latlng
+    handleAssignDestination(
+      selectedVehicleIdRef.current,
+      Number(lat.toFixed(6)),
+      Number(lng.toFixed(6)),
+      `${lat.toFixed(4)}, ${lng.toFixed(4)}`
+    )
+  }, [pickingMapDestination, handleAssignDestination])
 
   const handleRecalculate = useCallback(async (vehicleIdOverride) => {
     const targetVehicleId = vehicleIdOverride ?? selectedVehicleId
@@ -191,18 +430,26 @@ export default function App() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          vehicle_id: targetVehicleId,
           origin_lat: vehicle.lat,
           origin_lng: vehicle.lng,
           // Field names must match what the backend actually sets on vehicle
           // objects (destination_lat/destination_lng — see main.py's seed
           // data and WebSocket handlers). Falls back to a default only if
           // this vehicle genuinely has no destination assigned yet.
-          destination_lat: vehicle.destination_lat ?? 12.96,
-          destination_lng: vehicle.destination_lng ?? 77.62,
+          destination_lat: vehicle.destination_lat ?? 12.9610,
+          destination_lng: vehicle.destination_lng ?? 77.6387,
         }),
       })
       const data = await res.json()
-      setRoutePath(data.path_coords)
+      if (!res.ok) {
+        setOldRoutePath(null)
+        setRouteComparison(null)
+        setEdgeWeightChanges([])
+        showAlert({ severity: 'HIGH', message: data.detail || `No passable route for ${targetVehicleId}` })
+        return
+      }
+
       setEdgeWeightChanges(data.edge_weight_changes || [])
 
       if (data.crosses_flood_zone && data.original_path_coords) {
@@ -212,9 +459,6 @@ export default function App() {
           extraSeconds: data.eta_seconds - data.original_eta_seconds,
         })
       } else {
-        // The naive route doesn't cross any flood zone right now, so there's
-        // nothing meaningful to compare — clear any stale comparison from a
-        // previous recalculation rather than showing an outdated overlay.
         setOldRoutePath(null)
         setRouteComparison(null)
       }
@@ -222,17 +466,25 @@ export default function App() {
       setVehicles((prev) =>
         prev.map((v) =>
           v.id === targetVehicleId
-            ? { ...v, eta_seconds: data.eta_seconds, distance_m: data.distance_m, status: 'en_route' }
+            ? {
+                ...v,
+                route: data.path_coords,
+                route_index: 0,
+                eta_seconds: data.eta_seconds,
+                distance_m: data.distance_m,
+                status: 'en_route',
+              }
             : v
         )
       )
     } catch (e) {
       console.error('Route recalculation failed', e)
+      showAlert({ severity: 'HIGH', message: `Route recalculation failed: ${e.message}` })
     } finally {
       setLastRecalcMs(performance.now() - t0)
       setRecalculating(false)
     }
-  }, [selectedVehicleId])
+  }, [selectedVehicleId, showAlert])
 
   const handleFindCitizenRoute = useCallback(async (originText, destText) => {
     setCitizenLoading(true)
@@ -253,6 +505,8 @@ export default function App() {
         // before trusting the body as a successful RouteResponse.
         setCitizenError(data.detail || `Request failed (${res.status})`)
         setCitizenResult(null)
+        setRoutePath(null)
+        setDestination(null)
         return
       }
 
@@ -319,7 +573,7 @@ export default function App() {
     await wait(2500)
 
     setDemoRunning(false)
-  }, [vehicles, handleRecalculate, handleFindCitizenRoute, send])
+  }, [handleRecalculate, handleFindCitizenRoute, send])
 
   const runHistoricalReplay = useCallback(async (scenarioId) => {
     setReplayRunning(scenarioId)
@@ -431,8 +685,8 @@ export default function App() {
             initial={{ opacity: 0, y: -20, x: '-50%' }}
             animate={{ opacity: 1, y: 0, x: '-50%' }}
             exit={{ opacity: 0, y: -20, x: '-50%' }}
-            className="fixed top-20 left-1/2 z-[2000] glass-panel glow-border
-              px-5 py-3 rounded-xl flex items-center gap-3"
+            className="fixed top-20 left-1/2 md:left-[calc(50%-200px)] z-[2000] glass-panel glow-border
+              px-5 py-3 rounded-xl flex items-center gap-3 max-w-[calc(100vw-440px)] pointer-events-none"
           >
             <AlertTriangle size={16} className="text-amber-400 shrink-0" />
             <span className="text-sm font-medium text-text-primary">
@@ -467,10 +721,14 @@ export default function App() {
             floodZones={floodZones}
             vehicles={vehicles}
             selectedVehicleId={selectedVehicleId}
-            onSelectVehicle={setSelectedVehicleId}
+            onSelectVehicle={(id) => {
+              setSelectedVehicleId(id)
+              setPickingMapDestination(false)
+            }}
             routePath={routePath}
             oldRoutePath={oldRoutePath}
             destination={destination}
+            onMapClick={handleMapClick}
           />
         </div>
 
@@ -519,8 +777,15 @@ export default function App() {
                   <EmergencyDashboard
                     vehicles={vehicles}
                     selectedVehicleId={selectedVehicleId}
-                    onSelectVehicle={setSelectedVehicleId}
+                    onSelectVehicle={(id) => {
+                      setSelectedVehicleId(id)
+                      setPickingMapDestination(false)
+                    }}
                     onRecalculate={handleRecalculate}
+                    onAssignDestination={handleAssignDestination}
+                    onDeleteVehicle={handleDeleteVehicle}
+                    pickingMapDestination={pickingMapDestination}
+                    onTogglePickMapDestination={() => setPickingMapDestination((p) => !p)}
                     recalculating={recalculating}
                     lastRecalcMs={lastRecalcMs}
                     connected={connected}

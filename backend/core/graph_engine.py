@@ -10,6 +10,7 @@ Usage:
     G = get_graph()  # loads from cache if present, else downloads + caches
 """
 
+import math
 import os
 import pickle
 import logging
@@ -196,18 +197,28 @@ def graph_stats(G: nx.MultiDiGraph) -> dict:
 
 
 def nearest_node(G: nx.MultiDiGraph, lat: float, lon: float) -> int:
-    """Find nearest graph node to a given lat/lon using OSMnx if available,
-    falling back to a brute-force scan for the synthetic graph."""
-    try:
-        import osmnx as ox
-        return ox.nearest_nodes(G, X=lon, Y=lat)
-    except Exception:
-        best_node, best_dist = None, float("inf")
-        for n, data in G.nodes(data=True):
-            d = (data["y"] - lat) ** 2 + (data["x"] - lon) ** 2
-            if d < best_dist:
-                best_dist, best_node = d, n
-        return best_node
+    """Find nearest graph node to a given lat/lon.
+    Uses a fast cosine-corrected scan for city-subset graphs (avoiding slow
+    OSMnx import overhead on small graphs) and OSMnx for larger networks."""
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise ValueError("lat and lon must be finite numbers")
+    if G.number_of_nodes() == 0:
+        raise ValueError("Road graph contains no nodes")
+
+    if G.number_of_nodes() > 5000:
+        try:
+            import osmnx as ox
+            return ox.nearest_nodes(G, X=lon, Y=lat)
+        except Exception:
+            pass
+
+    cos_lat = math.cos(math.radians(lat))
+    best_node, best_dist = None, float("inf")
+    for n, data in G.nodes(data=True):
+        d = (data["y"] - lat) ** 2 + ((data["x"] - lon) * cos_lat) ** 2
+        if d < best_dist:
+            best_dist, best_node = d, n
+    return best_node
 
 
 if __name__ == "__main__":
